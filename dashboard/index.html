@@ -1,346 +1,509 @@
 <!DOCTYPE html>
 <html lang="en">
-
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>S.A.R.A. System Dashboard</title>
-    <!-- Use Google Fonts for premium look -->
-    <link
-        href="https://fonts.googleapis.com/css2?family=Orbitron:wght@400;700&family=Roboto:wght@300;400;700&display=swap"
-        rel="stylesheet">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>The Retinators · Face Locking</title>
     <style>
-        :root {
-            --primary-bg: #0a0a12;
-            --panel-bg: #13131f;
-            --accent-color: #00d4ff;
-            /* Neon Blue */
-            --alert-color: #ff0055;
-            /* Neon Red */
-            --success-color: #00ff9d;
-            /* Neon Green */
-            --text-color: #e0e0e0;
+      :root {
+        --bg: #f7f7f5;
+        --panel: #ffffff;
+        --text: #111111;
+        --muted: #6b6b6b;
+        --line: #e8e8e4;
+        --live: #1f7a4d;
+        --warn: #9a6700;
+        --danger: #b42318;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        color: var(--text);
+        background: var(--bg);
+        font: 14px/1.5 "Segoe UI", system-ui, sans-serif;
+      }
+
+      .layout {
+        max-width: 1080px;
+        margin: 0 auto;
+        padding: 32px 24px 48px;
+      }
+
+      .top {
+        display: flex;
+        justify-content: space-between;
+        align-items: flex-start;
+        gap: 24px;
+        margin-bottom: 32px;
+        padding-bottom: 24px;
+        border-bottom: 1px solid var(--line);
+      }
+
+      .top h1 {
+        margin: 0;
+        font-size: 20px;
+        font-weight: 600;
+        letter-spacing: -0.02em;
+      }
+
+      .top p {
+        margin: 4px 0 0;
+        color: var(--muted);
+        font-size: 13px;
+      }
+
+      .status-row {
+        display: flex;
+        gap: 16px;
+        font-size: 12px;
+        color: var(--muted);
+      }
+
+      .status-row span {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+      }
+
+      .dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: #c8c8c8;
+      }
+
+      .dot.on {
+        background: var(--live);
+      }
+
+      .grid {
+        display: grid;
+        grid-template-columns: 320px 1fr;
+        gap: 24px;
+      }
+
+      .panel {
+        background: var(--panel);
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        padding: 20px;
+      }
+
+      .panel + .panel {
+        margin-top: 16px;
+      }
+
+      .label {
+        margin: 0 0 12px;
+        font-size: 11px;
+        font-weight: 600;
+        letter-spacing: 0.06em;
+        text-transform: uppercase;
+        color: var(--muted);
+      }
+
+      .hero-status {
+        font-size: 28px;
+        font-weight: 600;
+        letter-spacing: -0.03em;
+        margin-bottom: 20px;
+      }
+
+      .hero-status.searching {
+        color: var(--warn);
+      }
+
+      .hero-status.locked {
+        color: var(--live);
+      }
+
+      .hero-status.lost {
+        color: var(--danger);
+      }
+
+      .rows {
+        display: grid;
+        gap: 10px;
+      }
+
+      .row {
+        display: flex;
+        justify-content: space-between;
+        gap: 16px;
+        padding: 8px 0;
+        border-bottom: 1px solid var(--line);
+        font-size: 13px;
+      }
+
+      .row:last-child {
+        border-bottom: 0;
+      }
+
+      .row span {
+        color: var(--muted);
+      }
+
+      .row strong {
+        font-weight: 500;
+        text-align: right;
+      }
+
+      .snapshot {
+        aspect-ratio: 4 / 3;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        overflow: hidden;
+        background: #f0f0ec;
+        display: grid;
+        place-items: center;
+        position: relative;
+      }
+
+      .snapshot img {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+      }
+
+      .snapshot .center-line {
+        position: absolute;
+        top: 0;
+        bottom: 0;
+        left: 50%;
+        width: 1px;
+        background: rgba(0, 0, 0, 0.15);
+      }
+
+      .snapshot .empty {
+        color: var(--muted);
+        font-size: 13px;
+      }
+
+      .list {
+        display: grid;
+        gap: 8px;
+      }
+
+      .list-item {
+        display: flex;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 10px 12px;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        font-size: 13px;
+      }
+
+      .list-item.active {
+        border-color: #111;
+      }
+
+      .list-item .meta {
+        color: var(--muted);
+        font-size: 12px;
+      }
+
+      .actions {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 12px;
+      }
+
+      .action {
+        padding: 14px 12px;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+      }
+
+      .action .name {
+        display: block;
+        margin-bottom: 6px;
+        font-size: 11px;
+        color: var(--muted);
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+      }
+
+      .action .value {
+        font-size: 15px;
+        font-weight: 500;
+      }
+
+      .action .value.hit {
+        color: var(--live);
+      }
+
+      .log {
+        max-height: 220px;
+        overflow: auto;
+        font-family: Consolas, "Courier New", monospace;
+        font-size: 12px;
+        color: #333;
+      }
+
+      .log div {
+        padding: 6px 0;
+        border-bottom: 1px solid var(--line);
+      }
+
+      .empty {
+        color: var(--muted);
+        font-size: 13px;
+      }
+
+      @media (max-width: 900px) {
+        .grid {
+          grid-template-columns: 1fr;
         }
 
-        body {
-            background-color: var(--primary-bg);
-            color: var(--text-color);
-            font-family: 'Roboto', sans-serif;
-            margin: 0;
-            padding: 0;
-            display: flex;
-            flex-direction: column;
-            align-items: center;
-            justify-content: center;
-            min-height: 100vh;
-            overflow: hidden;
+        .actions {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
         }
-
-        /* Ambient Background */
-        body::before {
-            content: "";
-            position: absolute;
-            top: 0;
-            left: 0;
-            width: 100%;
-            height: 100%;
-            background: radical-gradient(circle at 50% 50%, rgba(0, 212, 255, 0.05), transparent 70%);
-            z-index: -1;
-        }
-
-        header {
-            width: 100%;
-            padding: 20px;
-            text-align: center;
-            border-bottom: 1px solid rgba(255, 255, 255, 0.1);
-            background: rgba(19, 19, 31, 0.8);
-            backdrop-filter: blur(10px);
-            position: fixed;
-            top: 0;
-        }
-
-        h1 {
-            font-family: 'Orbitron', sans-serif;
-            margin: 0;
-            color: var(--accent-color);
-            text-transform: uppercase;
-            letter-spacing: 2px;
-            text-shadow: 0 0 10px rgba(0, 212, 255, 0.5);
-        }
-
-        .container {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
-            gap: 20px;
-            width: 90%;
-            max-width: 1200px;
-            margin-top: 100px;
-        }
-
-        .card {
-            background: var(--panel-bg);
-            border-radius: 12px;
-            padding: 25px;
-            box-shadow: 0 8px 32px rgba(0, 0, 0, 0.5);
-            border: 1px solid rgba(255, 255, 255, 0.05);
-            text-align: center;
-            transition: transform 0.3s ease;
-        }
-
-        .card:hover {
-            transform: translateY(-5px);
-            border-color: var(--accent-color);
-        }
-
-        .card h2 {
-            font-family: 'Orbitron', sans-serif;
-            font-size: 1.2rem;
-            color: rgba(255, 255, 255, 0.7);
-            margin-bottom: 20px;
-        }
-
-        .value {
-            font-size: 2.5rem;
-            font-weight: 700;
-            margin: 10px 0;
-        }
-
-        #movement-status {
-            color: var(--success-color);
-        }
-
-        #timestamp {
-            font-size: 1.5rem;
-            color: #888;
-        }
-
-        #connection-status {
-            font-size: 1.2rem;
-            color: #888;
-        }
-
-        /* Status Indicators */
-        .status-badge {
-            display: inline-block;
-            padding: 5px 12px;
-            border-radius: 20px;
-            font-weight: bold;
-            font-size: 0.9rem;
-            text-transform: uppercase;
-        }
-
-        .connected {
-            background: rgba(0, 255, 157, 0.1);
-            color: var(--success-color);
-            border: 1px solid var(--success-color);
-        }
-
-        .disconnected {
-            background: rgba(255, 0, 85, 0.1);
-            color: var(--alert-color);
-            border: 1px solid var(--alert-color);
-        }
-
-        /* Animation for movement */
-        @keyframes pulse {
-            0% {
-                transform: scale(1);
-                box-shadow: 0 0 0 0 rgba(0, 212, 255, 0.7);
-            }
-
-            70% {
-                transform: scale(1.05);
-                box-shadow: 0 0 0 10px rgba(0, 212, 255, 0);
-            }
-
-            100% {
-                transform: scale(1);
-                box-shadow: 0 0 0 0 rgba(0, 212, 255, 0);
-            }
-        }
-
-        .active-update {
-            animation: pulse 0.5s ease-out;
-        }
-
-        #log-panel {
-            grid-column: 1 / -1;
-            text-align: left;
-            max-height: 200px;
-            overflow-y: auto;
-            font-family: monospace;
-            font-size: 0.9rem;
-            color: #aaa;
-        }
-
-        .log-entry {
-            margin: 2px 0;
-            border-bottom: 1px solid rgba(255, 255, 255, 0.05);
-        }
+      }
     </style>
-</head>
+  </head>
+  <body>
+    <div class="layout">
+      <header class="top">
+        <div>
+          <h1>The Retinators</h1>
+          <p>Single-speaker tracking — lock status, motor commands, and assessment evidence</p>
+        </div>
+        <div class="status-row">
+          <span><i id="ws-dot" class="dot"></i> WebSocket</span>
+          <span><i id="feed-dot" class="dot"></i> Vision feed</span>
+        </div>
+      </header>
 
-<body>
-
-    <header>
-        <h1>S.A.R.A. Vision Control</h1>
-        <div style="margin-top: 5px; font-size: 0.8rem; color: #666;">Distributed Actuation System • Team 313</div>
-    </header>
-
-    <div class="container">
-        <!-- Face Picture Card -->
-        <div class="card">
-            <h2>Face Picture</h2>
-            <div id="face-container"
-                style="display: flex; justify-content: center; align-items: center; min-height: 200px;">
-                <img id="face-image" src="" alt="No face detected"
-                    style="max-width: 100%; max-height: 300px; border-radius: 8px; display: none; border: 2px solid var(--accent-color);" />
-                <div id="no-face-msg" style="color: #666; font-size: 1rem;">Waiting for face...</div>
+      <div class="grid">
+        <aside>
+          <section class="panel">
+            <p class="label">Lock Status</p>
+            <div id="status-label" class="hero-status searching">SEARCHING</div>
+            <div class="rows">
+              <div class="row"><span>Target</span><strong id="target-name">-</strong></div>
+              <div class="row"><span>Lock</span><strong id="locked-indicator">No</strong></div>
+              <div class="row"><span>Motor</span><strong id="servo-command" title="">SCAN</strong></div>
+              <div class="row"><span>Motor reason</span><strong id="servo-reason">-</strong></div>
+              <div class="row"><span>Confidence</span><strong id="confidence-score">-</strong></div>
+              <div class="row"><span>Faces</span><strong id="faces-count">0</strong></div>
+              <div class="row"><span>Enrolled</span><strong id="enrolled-count">0</strong></div>
             </div>
-        </div>
+          </section>
 
-        <!-- Movement Status Card -->
-        <div class="card">
-            <h2>Tracking Status</h2>
-            <div id="movement-status" class="value">WAITING...</div>
-            <div id="target-info" style="font-size: 1.2rem; color: #aaa; margin-top: 10px;">Target: --</div>
-            <div id="lock-status" class="status-badge" style="background: #333; color: #888; margin-top: 5px;">SEARCHING
+          <section class="panel">
+            <p class="label">Locked Face Snapshot</p>
+            <div class="snapshot">
+              <img id="snapshot-image" alt="Locked face" hidden />
+              <div id="snapshot-placeholder" class="empty">Waiting for vision node</div>
+              <div class="center-line" aria-hidden="true"></div>
             </div>
-            <div id="confidence" style="font-size: 0.9rem; color: #666; margin-top: 5px;">Confidence: --</div>
-        </div>
+          </section>
+        </aside>
 
-        <!-- System State Card -->
-        <div class="card">
-            <h2>System Connection</h2>
-            <div id="connection-status" class="status-badge disconnected">Disconnected</div>
-            <div id="timestamp" class="value" style="margin-top: 20px;">--:--:--</div>
-        </div>
+        <main>
+          <section class="panel">
+            <p class="label">Tracked Actions</p>
+            <div class="actions">
+              <div class="action">
+                <span class="name">Movement</span>
+                <span id="action-horizontal" class="value">-</span>
+              </div>
+              <div class="action">
+                <span class="name">Smile</span>
+                <span id="action-smile" class="value">-</span>
+              </div>
+              <div class="action">
+                <span class="name">Eyes</span>
+                <span id="action-eyes" class="value">-</span>
+              </div>
+              <div class="action">
+                <span class="name">Blink</span>
+                <span id="action-blink" class="value">-</span>
+              </div>
+            </div>
+          </section>
 
-        <!-- Log Panel -->
-        <div class="card" id="log-panel">
-            <h2>Event Log</h2>
-            <div id="logs"></div>
-        </div>
+          <section class="panel">
+            <p class="label">Detected Faces</p>
+            <div id="face-list" class="list">
+              <div class="empty">No faces detected yet</div>
+            </div>
+          </section>
+
+          <section class="panel">
+            <p class="label">Action Log</p>
+            <div id="action-log" class="log">
+              <div class="empty">No actions yet</div>
+            </div>
+          </section>
+        </main>
+      </div>
     </div>
 
     <script>
-        // Connect to Backend running on PC
-        const wsUrl = `ws://10.12.73.80:9002`;
-        let ws;
+      const statusLabel = document.getElementById("status-label");
+      const lockedIndicator = document.getElementById("locked-indicator");
+      const targetName = document.getElementById("target-name");
+      const servoCommand = document.getElementById("servo-command");
+      const servoReason = document.getElementById("servo-reason");
+      const confidenceScore = document.getElementById("confidence-score");
+      const facesCount = document.getElementById("faces-count");
+      const enrolledCount = document.getElementById("enrolled-count");
+      const faceList = document.getElementById("face-list");
+      const actionLog = document.getElementById("action-log");
+      const snapshotImage = document.getElementById("snapshot-image");
+      const snapshotPlaceholder = document.getElementById("snapshot-placeholder");
+      const wsDot = document.getElementById("ws-dot");
+      const feedDot = document.getElementById("feed-dot");
+      const actionHorizontal = document.getElementById("action-horizontal");
+      const actionSmile = document.getElementById("action-smile");
+      const actionEyes = document.getElementById("action-eyes");
+      const actionBlink = document.getElementById("action-blink");
 
-        const statusEl = document.getElementById('movement-status');
-        const connEl = document.getElementById('connection-status');
-        const timeEl = document.getElementById('timestamp');
-        const confEl = document.getElementById('confidence');
-        const logsEl = document.getElementById('logs');
+      let lastHeartbeatAt = 0;
+      let lastServoAt = 0;
 
-        function connect() {
-            ws = new WebSocket(wsUrl);
+      function setDot(node, online) {
+        node.className = online ? "dot on" : "dot";
+      }
 
-            ws.onopen = () => {
-                console.log('Connected to Backend');
-                connEl.textContent = 'CONNECTED';
-                connEl.className = 'status-badge connected';
-                addLog('System connected to backend.');
-            };
+      function setActionValue(node, text, active) {
+        node.textContent = text;
+        node.className = active ? "value hit" : "value";
+      }
 
-            ws.onclose = () => {
-                console.log('Disconnected');
-                connEl.textContent = 'DISCONNECTED';
-                connEl.className = 'status-badge disconnected';
-                addLog('Connection lost. Reconnecting...');
-                setTimeout(connect, 3000);
-            };
-
-            ws.onmessage = (event) => {
-                try {
-                    const data = JSON.parse(event.data);
-
-                    // Handle STATUS messages
-                    if (data.type === 'STATUS') {
-                        addLog(data.message);
-                        return;
-                    }
-
-                    // Handle MQTT Movement messages
-                    // Expected: { "status": "MOVE_LEFT", "confidence": 0.9, "timestamp": ... }
-                    if (data.status) {
-                        updateDashboard(data);
-                    }
-                } catch (e) {
-                    console.log('Non-JSON message:', event.data);
-                }
-            };
+      function renderFaces(faces) {
+        if (!faces || faces.length === 0) {
+          faceList.innerHTML = '<div class="empty">No faces detected yet</div>';
+          return;
         }
 
-        const targetEl = document.getElementById('target-info');
-        const lockEl = document.getElementById('lock-status');
-        const faceImageEl = document.getElementById('face-image');
-        const noFaceMsgEl = document.getElementById('no-face-msg');
+        faceList.innerHTML = faces
+          .map((face) => {
+            const label = face.locked ? `${face.name} · LOCKED` : face.name;
+            const className = face.locked ? "list-item active" : "list-item";
+            return `
+              <div class="${className}">
+                <div>${label}</div>
+                <div class="meta">${face.score.toFixed(2)}</div>
+              </div>
+            `;
+          })
+          .join("");
+      }
 
-        function updateDashboard(data) {
-            statusEl.textContent = data.status;
-
-            // Update Target Info
-            if (data.target) targetEl.textContent = `Target: ${data.target}`;
-
-            // Update Face Image - only update if new image received
-            if (data.face_image) {
-                faceImageEl.src = 'data:image/jpeg;base64,' + data.face_image;
-                faceImageEl.style.display = 'block';
-                noFaceMsgEl.style.display = 'none';
-            }
-            // Only clear image when target is lost (not locked)
-            else if (!data.locked) {
-                faceImageEl.style.display = 'none';
-                noFaceMsgEl.style.display = 'block';
-            }
-            // If locked but no new image, keep showing existing image
-
-            // Update Lock Status
-            if (data.locked) {
-                lockEl.textContent = "LOCKED";
-                lockEl.style.background = "rgba(0, 255, 157, 0.2)";
-                lockEl.style.color = "#00ff9d";
-                lockEl.style.border = "1px solid #00ff9d";
-            } else {
-                lockEl.textContent = "SEARCHING";
-                lockEl.style.background = "rgba(255, 165, 0, 0.2)";
-                lockEl.style.color = "orange";
-                lockEl.style.border = "1px solid orange";
-            }
-
-            // Visual feedback based on status
-            if (data.status === 'MOVE_LEFT') {
-                statusEl.style.color = '#ff0055'; // Red
-            } else if (data.status === 'MOVE_RIGHT') {
-                statusEl.style.color = '#00d4ff'; // Blue
-            } else if (data.status === 'CENTERED') {
-                statusEl.style.color = '#00ff9d'; // Green
-            } else {
-                statusEl.style.color = '#888';
-            }
-
-            statusEl.parentElement.classList.remove('active-update');
-            void statusEl.parentElement.offsetWidth; // Trigger reflow
-            statusEl.parentElement.classList.add('active-update');
-
-            if (data.confidence) confEl.textContent = `Confidence: ${(data.confidence * 100).toFixed(1)}%`;
-
-            const date = new Date();
-            timeEl.textContent = date.toLocaleTimeString();
+      function renderActionLog(entries) {
+        if (!entries || entries.length === 0) {
+          actionLog.innerHTML = '<div class="empty">No actions yet</div>';
+          return;
         }
 
-        function addLog(msg) {
-            const entry = document.createElement('div');
-            entry.className = 'log-entry';
-            entry.textContent = `[${new Date().toLocaleTimeString()}] ${msg}`;
-            logsEl.insertBefore(entry, logsEl.firstChild);
+        actionLog.innerHTML = entries
+          .slice()
+          .reverse()
+          .map((entry) => `<div>${entry}</div>`)
+          .join("");
+      }
+
+      function updateServo(data) {
+        const command = data.motor_command || data.servo_command || "SCAN";
+        servoCommand.textContent = command;
+        servoCommand.title = data.reason || data.servo_reason || "";
+        servoReason.textContent = data.reason || data.servo_reason || "-";
+        lastServoAt = Date.now();
+        setDot(feedDot, true);
+        lastHeartbeatAt = Date.now();
+      }
+
+      function updateMovement(data) {
+        const status = data.status || "SEARCHING";
+        statusLabel.textContent = status;
+        statusLabel.className = `hero-status ${status.toLowerCase()}`;
+        lockedIndicator.textContent = data.locked ? "Yes" : "No";
+        targetName.textContent = data.target || "-";
+        // Motor display is driven by the lightweight /servo topic for lower latency.
+        if (!lastServoAt || Date.now() - lastServoAt > 1500) {
+          const command = data.motor_command || data.servo_command || "SCAN";
+          servoCommand.textContent = command;
+          servoCommand.title = data.servo_reason || "";
+          servoReason.textContent = data.servo_reason || "-";
+        }
+        confidenceScore.textContent =
+          data.confidence_score !== undefined ? Number(data.confidence_score).toFixed(3) : "-";
+        facesCount.textContent = String(data.faces_detected || 0);
+        enrolledCount.textContent = String(data.enrolled_count || 0);
+        renderFaces(data.faces || []);
+        renderActionLog(data.action_log || []);
+
+        if (data.actions) {
+          setActionValue(actionHorizontal, data.actions.horizontal || "-", false);
+          setActionValue(actionSmile, data.actions.smiling ? "Yes" : "No", data.actions.smiling);
+          setActionValue(actionEyes, data.actions.eyes_open ? "Open" : "Closed", data.actions.eyes_open);
+          setActionValue(actionBlink, data.actions.blinked ? "Yes" : "No", data.actions.blinked);
+        } else {
+          setActionValue(actionHorizontal, status === "SEARCHING" ? "Scanning" : "-", false);
+          setActionValue(actionSmile, "-", false);
+          setActionValue(actionEyes, "-", false);
+          setActionValue(actionBlink, "-", false);
         }
 
-        // Init
-        connect();
+        setDot(feedDot, true);
+        lastHeartbeatAt = Date.now();
+      }
+
+      function updateSnapshot(data) {
+        if (!data.image) return;
+        snapshotImage.src = `data:image/jpeg;base64,${data.image}`;
+        snapshotImage.hidden = false;
+        snapshotPlaceholder.hidden = true;
+      }
+
+      function resolveBackendOrigin() {
+        const params = new URLSearchParams(window.location.search);
+        const override = params.get("backend");
+        if (override) return override.startsWith("http") ? override : `http://${override}`;
+        if (window.location.protocol === "file:") return "http://localhost:8080";
+        return window.location.origin;
+      }
+
+      function resolveWebSocketUrl() {
+        const backendUrl = new URL(resolveBackendOrigin());
+        const wsProtocol = backendUrl.protocol === "https:" ? "wss:" : "ws:";
+        return `${wsProtocol}//${backendUrl.host}/ws`;
+      }
+
+      function connect() {
+        const socket = new WebSocket(resolveWebSocketUrl());
+
+        socket.addEventListener("open", () => setDot(wsDot, true));
+        socket.addEventListener("close", () => {
+          setDot(wsDot, false);
+          setTimeout(connect, 2000);
+        });
+        socket.addEventListener("error", () => setDot(wsDot, false));
+        socket.addEventListener("message", (event) => {
+          const message = JSON.parse(event.data);
+          if (message.type === "servo") updateServo(message.data);
+          if (message.type === "movement") updateMovement(message.data);
+          if (message.type === "snapshot") updateSnapshot(message.data);
+          if (message.type === "heartbeat") {
+            setDot(feedDot, message.data.status === "online");
+            lastHeartbeatAt = Date.now();
+          }
+        });
+      }
+
+      setInterval(() => {
+        if (!lastHeartbeatAt) return;
+        if (Date.now() - lastHeartbeatAt > 5000) setDot(feedDot, false);
+      }, 1000);
+
+      connect();
     </script>
-</body>
-
+  </body>
 </html>

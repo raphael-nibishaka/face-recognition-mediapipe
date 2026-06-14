@@ -1,341 +1,279 @@
-# src/enroll.py
-"""
-enroll.py
-Enrollment tool using your working pipeline:
-camera -> Haar detection -> FaceMesh 5pt -> align_face_5pt (112x112) -> ArcFace embedding
-Stores template per identity (mean embedding, L2-normalized).
-Re-enroll behavior:
-- If data/enroll/<name> already contains aligned crops, those are loaded,
-embedded again, and INCLUDED in the template. New captures are appended.
-Outputs:
-- data/db/face_db.npz
-(name -> embedding vector)
-- data/db/face_db.json (metadata)
-Optional:
-- data/enroll/<name>/*.jpg aligned face crops
-Controls:
-- SPACE: capture one sample (if face found)
-- a: auto-capture toggle (captures periodically)
-- s: save enrollment (after enough total samples)
-- r: reset NEW samples (keeps existing crops on disk)
-- q: quit
-"""
-
 from __future__ import annotations
-import json
+
+import argparse
+import sys
 import time
-from dataclasses import dataclass
-from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+
 import cv2
 import numpy as np
-from .haar_5pt import Haar5ptDetector, align_face_5pt
-from .embed import ArcFaceEmbedderONNX
+
+from camera_utils import destroy_preview_windows, find_best_camera_index, format_camera_list, open_camera, read_frame, show_preview
+from detect import MediaPipeFaceDetector
+from embedder import ArcFaceEmbedder
+from face_db import is_enrolled, save_enrollment, verify_identity
+from face_utils import crop_face
 
 
-# -------------------------
-# Config
-# -------------------------
-@dataclass
-class EnrollConfig:
-    out_db_npz: Path = Path("data/db/face_db.npz")
-    out_db_json: Path = Path("data/db/face_db.json")
-    save_crops: bool = True
-    crops_dir: Path = Path("data/enroll")
-    samples_needed: int = 15
-    auto_capture_every_s: float = 0.25
-    max_existing_crops: int = 300
-    # UI
-    window_main: str = "enroll"
-    window_aligned: str = "aligned_112"
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Enroll a face into data/db/<name>/")
+    parser.add_argument("--name", required=True, help="Person name for enrollment")
+    parser.add_argument(
+        "--camera-index",
+        type=int,
+        default=-1,
+        help="Camera index (-1 = auto-select external USB / highest resolution)",
+    )
+    parser.add_argument(
+        "--samples",
+        type=int,
+        default=15,
+        help="Number of face samples to capture (assessment: 10-30)",
+    )
+    parser.add_argument("--min-confidence", type=float, default=0.7, help="Minimum detection confidence")
+    parser.add_argument(
+        "--verify-samples",
+        type=int,
+        default=3,
+        help="Verification captures after enrollment",
+    )
+    parser.add_argument(
+        "--match-threshold",
+        type=float,
+        default=0.45,
+        help="Cosine similarity threshold for verification",
+    )
+    parser.add_argument(
+        "--no-mirror",
+        action="store_true",
+        help="Disable horizontal flip (default: mirror mode)",
+    )
+    return parser.parse_args()
 
 
-# -------------------------
-# DB helpers
-# -------------------------
-def ensure_dirs(cfg: EnrollConfig) -> None:
-    cfg.out_db_npz.parent.mkdir(parents=True, exist_ok=True)
-    cfg.out_db_json.parent.mkdir(parents=True, exist_ok=True)
-    if cfg.save_crops:
-        cfg.crops_dir.mkdir(parents=True, exist_ok=True)
+def pick_best_face(detections):
+    if not detections:
+        return None
+    return max(detections, key=lambda item: item.confidence)
 
 
-def load_db(cfg: EnrollConfig) -> Dict[str, np.ndarray]:
-    if cfg.out_db_npz.exists():
-        data = np.load(cfg.out_db_npz, allow_pickle=True)
-        return {k: data[k].astype(np.float32) for k in data.files}
-    return {}
-
-
-def save_db(cfg: EnrollConfig, db: Dict[str, np.ndarray], meta: dict) -> None:
-    ensure_dirs(cfg)
-    np.savez(cfg.out_db_npz, **{k: v.astype(np.float32) for k, v in db.items()})
-    cfg.out_db_json.write_text(json.dumps(meta, indent=2), encoding="utf-8")
-
-
-def mean_embedding(embeddings: List[np.ndarray]) -> np.ndarray:
-    """Mean + L2 normalize."""
-    E = np.stack([e.reshape(-1) for e in embeddings], axis=0).astype(np.float32)
-    m = E.mean(axis=0)
-    m = m / (np.linalg.norm(m) + 1e-12)
-    return m.astype(np.float32)
-
-
-# -------------------------
-# Crops loader
-# -------------------------
-def _list_existing_crops(person_dir: Path, max_count: int) -> List[Path]:
-    if not person_dir.exists():
-        return []
-    files = sorted([p for p in person_dir.glob("*.jpg") if p.is_file()])
-    if len(files) > max_count:
-        files = files[-max_count:]
-    return files
-
-
-def load_existing_samples_from_crops(
-    cfg: EnrollConfig,
-    emb: ArcFaceEmbedderONNX,
-    person_dir: Path,
-) -> List[np.ndarray]:
-    """
-    Reads aligned crops from disk and re-embeds them.
-    """
-    if not cfg.save_crops:
-        return []
-    crops = _list_existing_crops(person_dir, cfg.max_existing_crops)
-    base: List[np.ndarray] = []
-    for p in crops:
-        img = cv2.imread(str(p))
-        if img is None:
-            continue
-        try:
-            r = emb.embed(img)
-            base.append(r.embedding)
-        except Exception:
-            continue
-    return base
-
-
-# -------------------------
-# UI helpers
-# -------------------------
-def draw_status(
-    frame: np.ndarray,
-    name: str,
-    base_count: int,
-    new_count: int,
-    needed: int,
-    auto: bool,
-    msg: str = "",
-) -> None:
-    total = base_count + new_count
-    lines = [
-        f"ENROLL: {name}",
-        f"Existing: {base_count} | New: {new_count} | Total: {total} / {needed}",
-        f"Auto: {'ON' if auto else 'OFF'} (toggle: a)",
-        "SPACE=capture | s=save | r=reset NEW | q=quit",
-    ]
-    if msg:
-        lines.insert(0, msg)
-
-    y = 30
+def draw_status(frame: np.ndarray, lines: list[str]) -> None:
+    y = 28
     for line in lines:
         cv2.putText(
             frame,
             line,
-            (10, y),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.62,
-            (0, 0, 0),
-            4,
-            cv2.LINE_AA,
-        )
-        cv2.putText(
-            frame,
-            line,
-            (10, y),
+            (12, y),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.62,
             (255, 255, 255),
             2,
             cv2.LINE_AA,
         )
-        y += 26
+        y += 28
 
 
-# -------------------------
-# Main
-# -------------------------
-def main():
-    cfg = EnrollConfig()
-    ensure_dirs(cfg)
+def capture_samples(
+    cap: cv2.VideoCapture,
+    detector: MediaPipeFaceDetector,
+    embedder: ArcFaceEmbedder,
+    target_count: int,
+    min_confidence: float,
+    mirror: bool,
+    person_name: str,
+) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    embeddings: list[np.ndarray] = []
+    crops: list[np.ndarray] = []
+    last_capture_at = 0.0
+    cooldown_seconds = 0.35
 
-    name = input("Enter person name to enroll (e.g., Alice): ").strip()
-    if not name:
-        print("No name provided. Exiting.")
-        return
+    while len(embeddings) < target_count:
+        ok, frame = read_frame(cap)
+        if not ok:
+            raise RuntimeError("Camera read failed during enrollment.")
 
-    det = Haar5ptDetector(min_size=(70, 70), smooth_alpha=0.80, debug=False)
-    emb = ArcFaceEmbedderONNX(
-        model_path="models/embedder_arcface.onnx",
-        input_size=(112, 112),
-        debug=False,
-    )
+        if mirror:
+            frame = cv2.flip(frame, 1)
 
-    db = load_db(cfg)
-    person_dir = cfg.crops_dir / name
-    if cfg.save_crops:
-        person_dir.mkdir(parents=True, exist_ok=True)
+        detections = [d for d in detector.detect(frame) if d.confidence >= min_confidence]
+        best_face = pick_best_face(detections)
 
-    base_samples: List[np.ndarray] = load_existing_samples_from_crops(
-        cfg, emb, person_dir
-    )
-    new_samples: List[np.ndarray] = []
+        display = frame.copy()
+        status = [
+            f"Enrolling: {person_name}",
+            f"Samples: {len(embeddings)}/{target_count}",
+            "Press SPACE to capture (one face only)",
+            "Press q to cancel",
+        ]
 
-    status_msg = ""
-    if base_samples:
-        status_msg = f"Loaded {len(base_samples)} existing samples from disk."
+        if len(detections) > 1:
+            status.append("Show only one face")
+        elif best_face is None:
+            status.append("No face detected")
+        else:
+            x1, y1, x2, y2 = best_face.bbox
+            cv2.rectangle(display, (x1, y1), (x2, y2), (0, 220, 0), 2)
+            status.append(f"Ready ({best_face.confidence:.2f})")
 
-    auto = False
-    last_auto = 0.0
+        draw_status(display, status)
+        show_preview("Face Enrollment", display)
 
-    cap = cv2.VideoCapture(1)
-    if not cap.isOpened():
-        raise RuntimeError("Failed to open camera.")
+        key = cv2.waitKey(1) & 0xFF
+        if key == ord("q"):
+            raise KeyboardInterrupt("Enrollment cancelled.")
+        if key != ord(" "):
+            continue
+        if len(detections) != 1 or best_face is None:
+            continue
 
-    cv2.namedWindow(cfg.window_main, cv2.WINDOW_NORMAL)
-    cv2.namedWindow(cfg.window_aligned, cv2.WINDOW_NORMAL)
-    cv2.resizeWindow(cfg.window_aligned, 240, 240)
+        now = time.monotonic()
+        if now - last_capture_at < cooldown_seconds:
+            continue
 
-    print("\nEnrollment started.")
-    if base_samples:
-        print(
-            f"Re-enroll mode: found {len(base_samples)} existing samples in {person_dir}/"
+        face_crop = crop_face(frame, best_face.bbox)
+        if face_crop.size == 0:
+            continue
+
+        embedding = embedder.embed(face_crop)
+        embeddings.append(embedding)
+        crops.append(face_crop)
+        last_capture_at = now
+
+    return crops, embeddings
+
+
+def verify_enrollment(
+    cap: cv2.VideoCapture,
+    detector: MediaPipeFaceDetector,
+    embedder: ArcFaceEmbedder,
+    person_name: str,
+    verify_samples: int,
+    min_confidence: float,
+    mirror: bool,
+    threshold: float,
+) -> tuple[bool, list[float]]:
+    scores: list[float] = []
+    passed = 0
+
+    for _ in range(verify_samples):
+        ok, frame = read_frame(cap)
+        if not ok:
+            break
+
+        if mirror:
+            frame = cv2.flip(frame, 1)
+
+        detections = [d for d in detector.detect(frame) if d.confidence >= min_confidence]
+        best_face = pick_best_face(detections)
+        if best_face is None:
+            scores.append(0.0)
+            continue
+
+        face_crop = crop_face(frame, best_face.bbox)
+        if face_crop.size == 0:
+            scores.append(0.0)
+            continue
+
+        embedding = embedder.embed(face_crop)
+        matched, score = verify_identity(person_name, embedding, threshold=threshold)
+        scores.append(score)
+        if matched:
+            passed += 1
+
+        display = frame.copy()
+        x1, y1, x2, y2 = best_face.bbox
+        color = (0, 220, 0) if matched else (0, 0, 220)
+        cv2.rectangle(display, (x1, y1), (x2, y2), color, 2)
+        draw_status(
+            display,
+            [
+                f"Verifying: {person_name}",
+                f"Score: {score:.3f} (need >= {threshold:.2f})",
+                f"Checks passed: {passed}/{verify_samples}",
+            ],
         )
+        show_preview("Face Enrollment", display)
+        cv2.waitKey(350)
 
-    print("Tip: stable lighting, move slightly left/right, different expressions.")
-    print("Controls: SPACE=capture, a=auto, s=save, r=reset NEW, q=quit\n")
+    required_passes = max(1, verify_samples // 2 + verify_samples % 2)
+    return passed >= required_passes, scores
 
-    t0 = time.time()
-    frames = 0
-    fps: Optional[float] = None
+
+def main() -> int:
+    args = parse_args()
+    mirror = not args.no_mirror
+    person_name = args.name.strip()
+
+    if args.samples < 3:
+        print("Use at least 3 samples for stable enrollment.", file=sys.stderr)
+        return 1
+
+    if args.camera_index < 0:
+        print(format_camera_list(), flush=True)
+        args.camera_index = find_best_camera_index(prefer_external=True)
 
     try:
-        while True:
-            ok, frame = cap.read()
-            if not ok:
-                break
+        cap, _ = open_camera(args.camera_index, prefer_external=True)
+    except RuntimeError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
 
-            vis = frame.copy()
-            faces = det.detect(frame, max_faces=1)
-            aligned: Optional[np.ndarray] = None
+    detector = MediaPipeFaceDetector(min_detection_confidence=args.min_confidence)
+    embedder = ArcFaceEmbedder()
 
-            if faces:
-                f = faces[0]
-                cv2.rectangle(vis, (f.x1, f.y1), (f.x2, f.y2), (0, 255, 0), 2)
-                for x, y in f.kps.astype(int):
-                    cv2.circle(vis, (int(x), int(y)), 3, (0, 255, 0), -1)
-                aligned, _ = align_face_5pt(frame, f.kps, out_size=(112, 112))
-                cv2.imshow(cfg.window_aligned, aligned)
-            else:
-                cv2.imshow(cfg.window_aligned, np.zeros((112, 112, 3), dtype=np.uint8))
+    try:
+        crops, embedding_list = capture_samples(
+            cap=cap,
+            detector=detector,
+            embedder=embedder,
+            target_count=args.samples,
+            min_confidence=args.min_confidence,
+            mirror=mirror,
+            person_name=person_name,
+        )
 
-            now = time.time()
-            if (
-                auto
-                and aligned is not None
-                and (now - last_auto) >= cfg.auto_capture_every_s
-            ):
-                r = emb.embed(aligned)
-                new_samples.append(r.embedding)
-                last_auto = now
-                status_msg = f"Auto captured NEW ({len(new_samples)})"
-                if cfg.save_crops:
-                    fn = person_dir / f"{int(now * 1000)}.jpg"
-                    cv2.imwrite(str(fn), aligned)
+        record = save_enrollment(
+            name=person_name,
+            embeddings=np.stack(embedding_list, axis=0),
+            sample_images=crops,
+        )
 
-            frames += 1
-            dt = time.time() - t0
-            if dt >= 1.0:
-                fps = frames / dt
-                frames = 0
-                t0 = time.time()
+        verified, scores = verify_enrollment(
+            cap=cap,
+            detector=detector,
+            embedder=embedder,
+            person_name=record.name,
+            verify_samples=args.verify_samples,
+            min_confidence=args.min_confidence,
+            mirror=mirror,
+            threshold=args.match_threshold,
+        )
 
-            if fps is not None:
-                cv2.putText(
-                    vis,
-                    f"FPS: {fps:.1f}",
-                    (10, vis.shape[0] - 12),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.7,
-                    (0, 255, 0),
-                    2,
-                    cv2.LINE_AA,
-                )
+        if not is_enrolled(record.name):
+            print("Enrollment files were not saved correctly.", file=sys.stderr)
+            return 1
 
-            draw_status(
-                vis,
-                name=name,
-                base_count=len(base_samples),
-                new_count=len(new_samples),
-                needed=cfg.samples_needed,
-                auto=auto,
-                msg=status_msg,
-            )
+        if verified:
+            print(f"Enrollment successful for '{record.name}'.")
+            print(f"Saved to: {record.person_dir}")
+            print(f"Samples stored: {record.sample_count}")
+            if scores:
+                print(f"Verification scores: {', '.join(f'{s:.3f}' for s in scores)}")
+            return 0
 
-            cv2.imshow(cfg.window_main, vis)
-            key = cv2.waitKey(1) & 0xFF
-
-            if key == ord("q"):
-                break
-            if key == ord("a"):
-                auto = not auto
-                status_msg = f"Auto mode {'ON' if auto else 'OFF'}"
-            if key == ord("r"):
-                new_samples.clear()
-                status_msg = "NEW samples reset (existing kept)."
-            if key == ord(" "):
-                if aligned is None:
-                    status_msg = "No face detected. Not captured."
-                else:
-                    r = emb.embed(aligned)
-                    new_samples.append(r.embedding)
-                    status_msg = f"Captured NEW ({len(new_samples)})"
-                    if cfg.save_crops:
-                        fn = person_dir / f"{int(time.time() * 1000)}.jpg"
-                        cv2.imwrite(str(fn), aligned)
-            if key == ord("s"):
-                total = len(base_samples) + len(new_samples)
-                if total < max(3, cfg.samples_needed // 2):
-                    status_msg = f"Not enough total samples to save (have {total})."
-                    continue
-
-                all_samples = base_samples + new_samples
-                template = mean_embedding(all_samples)
-                db[name] = template
-
-                meta = {
-                    "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-                    "embedding_dim": int(template.size),
-                    "names": sorted(db.keys()),
-                    "samples_existing_used": int(len(base_samples)),
-                    "samples_new_used": int(len(new_samples)),
-                    "samples_total_used": int(len(all_samples)),
-                    "note": "Embeddings are L2-normalized vectors. Matching uses cosine similarity.",
-                }
-
-                save_db(cfg, db, meta)
-                status_msg = f"Saved '{name}' to DB. Total identities: {len(db)}"
-                print(status_msg)
-
-                base_samples = load_existing_samples_from_crops(cfg, emb, person_dir)
-                new_samples.clear()
-
+        print(f"Enrollment saved for '{record.name}', but verification failed.", file=sys.stderr)
+        print(f"Saved to: {record.person_dir}", file=sys.stderr)
+        if scores:
+            print(f"Verification scores: {', '.join(f'{s:.3f}' for s in scores)}", file=sys.stderr)
+        print("Try enrolling again with better lighting and a clear front-facing pose.", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        print("Enrollment cancelled.", file=sys.stderr)
+        return 130
     finally:
+        detector.close()
         cap.release()
-        cv2.destroyAllWindows()
+        destroy_preview_windows()
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

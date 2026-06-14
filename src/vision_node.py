@@ -1,179 +1,376 @@
-"""
-vision_node.py
-Simulated Vision Node for Distributed Vision-Control System.
-Tracks face and publishes movement commands via MQTT.
-Topic: vision/team313/movement
-"""
+from __future__ import annotations
 
-import time
 import argparse
-import cv2
-import json
-import numpy as np
-import paho.mqtt.client as mqtt
-from pathlib import Path
 import sys
-import base64
 
-# Add src to path if needed
-sys.path.append(str(Path(__file__).parent.parent))
+import cv2
 
-# Import Face Locking modules
-from src.haar_5pt import Haar5ptDetector
-from src.recognize import ArcFaceEmbedderONNX, FaceDBMatcher, load_db_npz
-from src.face_locking import FaceLockSystem
+from camera_utils import destroy_preview_windows, find_best_camera_index, format_camera_list, open_camera, read_frame, reopen_camera, show_preview, warmup_capture
+from detect import MediaPipeFaceDetector
+from embedder import ArcFaceEmbedder
+from face_db import is_enrolled, list_enrolled, load_gallery, sanitize_person_name
+from face_locking import FaceLockSession, LockState, TrackedFace
+from face_utils import boxes_same_person, crop_face, draw_face_label
 
-# Configuration
-DEFAULT_BROKER = "[IP_ADDRESS]" 
-PORT = 1883
-TEAM_ID = "team313"
-TOPIC_MOVEMENT = f"vision/{TEAM_ID}/movement"
-TOPIC_HEARTBEAT = f"vision/{TEAM_ID}/heartbeat"
 
-class VisionNode:
-    def __init__(self, broker, port, target_name):
-        # MQTT Setup
-        self.client = mqtt.Client(client_id=f"{TEAM_ID}_vision_node")
-        self.client.on_connect = self.on_connect
-        self.client.connect(broker, port, 60)
-        self.client.loop_start()
-        
-        # Face Recognition & Locking Setup
-        print("Initializing Face Recognition...")
-        self.det = Haar5ptDetector(min_size=(70, 70))
-        self.embedder = ArcFaceEmbedderONNX(input_size=(112, 112))
-        
-        # Load Database
-        db_path = Path(__file__).parent.parent / "data/db/face_db.npz"
-        if not db_path.exists():
-            print(f"ERROR: Face DB not found at {db_path}. Run enroll.py first!")
-            sys.exit(1)
-            
-        db = load_db_npz(db_path)
-        if target_name not in db:
-            print(f"WARNING: Target '{target_name}' not in database. Available: {list(db.keys())}")
-        
-        self.matcher = FaceDBMatcher(db, dist_thresh=0.60)
-        self.system = FaceLockSystem(target_name, self.matcher, self.det)
-        
-        self.running = True
-        self.last_heartbeat = 0
-        self.last_publish_time = 0
-        self.mqtt_topic = TOPIC_MOVEMENT
-        self.snapshot_sent = False  # Track if we've sent the face snapshot
+def _overlaps_locked(face: TrackedFace, locked_face: TrackedFace) -> bool:
+    return boxes_same_person(face.bbox, locked_face.bbox)
+from mqtt_publisher import VisionMqttPublisher
+from session_logger import SessionLogger
+from servo_serial import ServoDryRunController, ServoSerialController
 
-    def on_connect(self, client, userdata, flags, rc):
-        print(f"Connected to MQTT Broker with result code {rc}")
-        self.publish_heartbeat()
+LOCKED_COLOR = (0, 255, 255)
+KNOWN_COLOR = (0, 220, 0)
+UNKNOWN_COLOR = (0, 140, 255)
+SEARCHING_COLOR = (0, 165, 255)
 
-    def publish_movement(self, status, confidence=1.0, target=None, locked=False, face_image=None):
-        payload = {
-            "status": status,
-            "confidence": confidence,
-            "target": target,
-            "locked": locked,
-            "timestamp": time.time()
-        }
-        
-        # Add face image if available
-        if face_image is not None:
-            _, buffer = cv2.imencode('.jpg', face_image, [cv2.IMWRITE_JPEG_QUALITY, 70])
-            payload["face_image"] = base64.b64encode(buffer).decode('utf-8')
-        
-        self.client.publish(self.mqtt_topic, json.dumps(payload))
-        print(f"Published: {status} (image: {'yes' if face_image is not None else 'no'})")
 
-    def publish_heartbeat(self):
-        payload = {
-            "node": "pc_vision",
-            "status": "ONLINE",
-            "timestamp": time.time()
-        }
-        self.client.publish(TOPIC_HEARTBEAT, json.dumps(payload))
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Face locking with multi-face recognition and action tracking.")
+    parser.add_argument("--name", required=True, help="Enrolled person name to lock onto")
+    parser.add_argument(
+        "--camera-index",
+        type=int,
+        default=1,
+        help="Camera index (default: 1 = external FalkonEye USB, use -1 for same)",
+    )
+    parser.add_argument("--min-confidence", type=float, default=0.6, help="Minimum face detection confidence")
+    parser.add_argument("--match-threshold", type=float, default=0.45, help="Recognition match threshold")
+    parser.add_argument(
+        "--no-mirror",
+        action="store_true",
+        help="Disable horizontal flip (default: mirror mode)",
+    )
+    parser.add_argument(
+        "--serial-port",
+        default=None,
+        help="Arduino UNO USB port (e.g. COM5). Omit for ESP8266 servo via MQTT.",
+    )
+    parser.add_argument("--baud-rate", type=int, default=115200, help="Serial baud rate")
+    parser.add_argument(
+        "--invert-servo",
+        action="store_true",
+        help="Invert left/right servo direction if the mount is reversed",
+    )
+    parser.add_argument("--mqtt-broker", default="localhost", help="MQTT broker host")
+    parser.add_argument("--mqtt-port", type=int, default=1883, help="MQTT broker port")
+    parser.add_argument("--mqtt-team", default="retinators", help="MQTT team namespace")
+    parser.add_argument(
+        "--no-mqtt",
+        action="store_true",
+        help="Disable MQTT publishing to dashboard",
+    )
+    parser.add_argument(
+        "--no-log",
+        action="store_true",
+        help="Disable CSV session logging (assessment evidence)",
+    )
+    return parser.parse_args()
 
-    def run(self):
-        cap = cv2.VideoCapture(1) # Use default camera
-        if not cap.isOpened():
-             cap = cv2.VideoCapture(1)
-        
-        print(f"Vision Node Started. Tracking target: {self.system.target_name}")
-        print(f"Publishing to {TOPIC_MOVEMENT}")
-        
-        while self.running:
-            ret, frame = cap.read()
-            if not ret: break
-            
-            # Flip for mirror effect
-            frame = cv2.flip(frame, 1)
-            H, W = frame.shape[:2]
-            
-            # Process Frame using FaceLockSystem
-            # Note: process_frame now returns (vis_frame, target_face_obj)
-            vis, target_face = self.system.process_frame(frame, self.embedder)
-            
-            status = "NO_FACE"
-            face_crop = None
-            
-            if target_face:
-                # Target is found and locked
-                f = target_face
-                
-                # Extract face crop for dashboard (only if not sent yet)
-                if not self.snapshot_sent:
-                    x1, y1, x2, y2 = int(f.x1), int(f.y1), int(f.x2), int(f.y2)
-                    # Add padding
-                    pad = 20
-                    x1 = max(0, x1 - pad)
-                    y1 = max(0, y1 - pad)
-                    x2 = min(W, x2 + pad)
-                    y2 = min(H, y2 + pad)
-                    face_crop = frame[y1:y2, x1:x2]
-                    self.snapshot_sent = True  # Mark as sent
-                    print("📸 Face snapshot captured and will be sent")
-                
-                # Calculate Center
-                cx = (f.x1 + f.x2) / 2.0
-                cx_norm = cx / W
-                
-                # Movement Logic
-                # Deadband: 0.4 to 0.6 is CENTERED
-                if cx_norm < 0.4:
-                    status = "MOVE_LEFT"
-                elif cx_norm > 0.6:
-                    status = "MOVE_RIGHT"
-                else:
-                    status = "CENTERED"
-            else:
-                # No face detected - reset snapshot flag
-                if self.snapshot_sent:
-                    self.snapshot_sent = False
-                    print("🔓 Target lost - snapshot flag reset")
-            
-            # --- RATE LIMITING (10Hz) ---
-            current_time = time.time()
-            if current_time - self.last_publish_time >= 0.1:
-                is_locked = (status != "NO_FACE")
-                self.publish_movement(status, target=self.system.target_name, locked=is_locked, face_image=face_crop)
-                self.last_publish_time = current_time
-            
-            # Heartbeat every 5s
-            if time.time() - self.last_heartbeat > 5:
-                self.publish_heartbeat()
-                self.last_heartbeat = time.time()
-            
-            cv2.imshow("Vision Node (Locked)", vis)
-            if cv2.waitKey(1) & 0xFF == ord('q'):
+
+def encode_jpeg(face_crop) -> bytes | None:
+    if face_crop is None or face_crop.size == 0:
+        return None
+    ok, encoded = cv2.imencode(".jpg", face_crop, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+    if not ok:
+        return None
+    return encoded.tobytes()
+
+
+def draw_locked_face(frame, face: TrackedFace, state: LockState) -> None:
+    label = f"LOCKED: {state.target_name} ({face.identity.score:.2f})"
+    draw_face_label(frame, face.bbox, label, LOCKED_COLOR)
+
+    if state.actions is None:
+        return
+
+    x1, y1, x2, y2 = face.bbox
+    action_lines = [
+        f"Move: {state.actions.horizontal}",
+        f"Smile: {'YES' if state.actions.smiling else 'no'}",
+        f"Eyes: {'OPEN' if state.actions.eyes_open else 'CLOSED'}",
+    ]
+    if state.actions.blinked:
+        action_lines.append("Blink detected")
+
+    y = y2 + 22
+    for line in action_lines:
+        cv2.putText(
+            frame,
+            line,
+            (x1, min(y, frame.shape[0] - 8)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.48,
+            LOCKED_COLOR,
+            1,
+            cv2.LINE_AA,
+        )
+        y += 18
+
+
+def draw_other_faces(
+    frame,
+    faces: list[TrackedFace],
+    locked_face: TrackedFace | None = None,
+) -> None:
+    for face in faces:
+        if face.is_locked:
+            continue
+        if locked_face is not None and _overlaps_locked(face, locked_face):
+            continue
+
+        if face.identity.is_known:
+            label = f"{face.identity.name} ({face.identity.score:.2f})"
+            color = KNOWN_COLOR
+        else:
+            label = f"Unknown ({face.identity.score:.2f})"
+            color = UNKNOWN_COLOR
+        draw_face_label(frame, face.bbox, label, color)
+
+
+def draw_center_guide(frame) -> None:
+    center_x = frame.shape[1] // 2
+    cv2.line(frame, (center_x, 0), (center_x, frame.shape[0]), (180, 180, 180), 1)
+    cv2.putText(
+        frame,
+        "CENTER",
+        (center_x - 34, 18),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.45,
+        (180, 180, 180),
+        1,
+        cv2.LINE_AA,
+    )
+
+
+def draw_hud(frame, state: LockState, enrolled_names: list[str], servo_command: str | None) -> None:
+    lines = [
+        f"Lock target: {state.target_name}",
+        f"Status: {state.status}",
+        f"Enrolled: {', '.join(enrolled_names) if enrolled_names else 'none'}",
+        "Press r to reload database, q to quit",
+    ]
+    if servo_command:
+        lines.insert(2, f"Motor: {servo_command}")
+    if state.status == "SEARCHING":
+        lines.insert(2, "Looking for target person...")
+    elif state.status == "LOST":
+        lines.insert(2, "Target temporarily lost...")
+
+    y = 28
+    for line in lines:
+        cv2.putText(
+            frame,
+            line,
+            (12, y),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            (255, 255, 255),
+            2,
+            cv2.LINE_AA,
+        )
+        y += 24
+
+    if state.action_log:
+        y = frame.shape[0] - 12 - (len(state.action_log) * 20)
+        for entry in state.action_log:
+            cv2.putText(
+                frame,
+                entry,
+                (12, y),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.48,
+                (220, 220, 220),
+                1,
+                cv2.LINE_AA,
+            )
+            y += 20
+
+
+def main() -> int:
+    args = parse_args()
+    mirror = not args.no_mirror
+    target_name = sanitize_person_name(args.name)
+
+    if not is_enrolled(target_name):
+        print(f"'{target_name}' is not enrolled. Run: python src/enroll.py --name {target_name}", file=sys.stderr)
+        return 1
+
+    if args.camera_index < 0:
+        print(format_camera_list(), flush=True)
+        args.camera_index = find_best_camera_index(prefer_external=True)
+
+    try:
+        cap, camera_info = open_camera(args.camera_index, prefer_external=True)
+    except RuntimeError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+    detector = MediaPipeFaceDetector(min_detection_confidence=args.min_confidence)
+    embedder = ArcFaceEmbedder()
+    gallery = load_gallery()
+    session = FaceLockSession(target_name=target_name, match_threshold=args.match_threshold)
+    session.set_gallery(gallery)
+    enrolled_names = list_enrolled()
+
+    servo = None
+    if args.serial_port:
+        try:
+            servo = ServoSerialController(
+                port=args.serial_port,
+                baud_rate=args.baud_rate,
+                invert_servo=args.invert_servo,
+            )
+            print(f"Servo connected on {args.serial_port} (USB serial)")
+        except Exception as exc:
+            print(f"Warning: could not open {args.serial_port}: {exc}", file=sys.stderr)
+            print(
+                "Close Arduino IDE Serial Monitor or any app using that port, then retry.\n"
+                "Continuing with MQTT -> ESP8266 for servo control.",
+                file=sys.stderr,
+            )
+            servo = ServoDryRunController(invert_servo=args.invert_servo)
+    else:
+        servo = ServoDryRunController(invert_servo=args.invert_servo)
+        print(
+            "Servo via MQTT -> ESP8266 (topic: vision/retinators/servo). "
+            "Backend must be running; flash esp8266/face_servo/face_servo.ino first."
+        )
+        print("For Arduino UNO over USB instead, add: --serial-port COM5")
+
+    session_logger = None
+    if not args.no_log:
+        session_logger = SessionLogger(speaker_id=target_name)
+        print(f"Session logging enabled: {session_logger.csv_path}")
+
+    mqtt_publisher = None
+    if not args.no_mqtt:
+        try:
+            mqtt_publisher = VisionMqttPublisher(
+                broker=args.mqtt_broker,
+                port=args.mqtt_port,
+                team_id=args.mqtt_team,
+            )
+            print(
+                f"MQTT enabled for team '{args.mqtt_team}' "
+                f"(servo: vision/{args.mqtt_team}/servo, dashboard: vision/{args.mqtt_team}/movement)"
+            )
+        except Exception as exc:
+            print(f"MQTT disabled: {exc}", file=sys.stderr)
+
+    try:
+        warmup_capture(cap, frames=15)
+        print("Camera warmup done. Press q in the Face Locking window to quit.", flush=True)
+
+        failed_reads = 0
+        while True:
+            ok, frame = read_frame(cap)
+            if not ok or frame is None:
+                failed_reads += 1
+                if failed_reads == 15:
+                    print("Camera stream interrupted — attempting reconnect...", flush=True)
+                    try:
+                        cap.release()
+                        cap, camera_info = reopen_camera(camera_info)
+                        warmup_capture(cap, frames=10)
+                        failed_reads = 0
+                        continue
+                    except RuntimeError:
+                        pass
+                if failed_reads >= 30:
+                    print(
+                        "Camera stopped delivering frames. Close other apps using the camera and retry.",
+                        file=sys.stderr,
+                    )
+                    break
+                continue
+            failed_reads = 0
+
+            if mirror:
+                frame = cv2.flip(frame, 1)
+
+            frame_height, frame_width = frame.shape[:2]
+            detections = [face for face in detector.detect(frame) if face.confidence >= args.min_confidence]
+
+            embeddings: list = []
+            valid_detections = []
+            for detection in detections:
+                face_crop = crop_face(frame, detection.bbox)
+                if face_crop.size == 0:
+                    continue
+                try:
+                    embeddings.append(embedder.embed(face_crop))
+                    valid_detections.append(detection)
+                except ValueError:
+                    continue
+
+            tracked_faces, state = session.process_frame(
+                detections=valid_detections,
+                embeddings=embeddings,
+                frame_bgr=frame,
+                frame_width=frame_width,
+                frame_height=frame_height,
+            )
+
+            servo_cmd = servo.update(state)
+
+            snapshot_jpeg = None
+            if state.locked_face is not None:
+                locked_crop = crop_face(frame, state.locked_face.bbox)
+                snapshot_jpeg = encode_jpeg(locked_crop)
+
+            if session_logger is not None:
+                session_logger.log_frame(state, servo_cmd, tracked_faces)
+
+            if mqtt_publisher is not None:
+                mqtt_publisher.publish_frame_state(
+                    state=state,
+                    tracked_faces=tracked_faces,
+                    servo_command=servo_cmd,
+                    enrolled_names=enrolled_names,
+                    snapshot_jpeg=snapshot_jpeg,
+                )
+
+            draw_center_guide(frame)
+            display_locked = state.locked_face if state.status == "LOCKED" else None
+            draw_other_faces(frame, tracked_faces, locked_face=display_locked)
+            if display_locked is not None:
+                draw_locked_face(frame, display_locked, state)
+            elif state.status == "SEARCHING":
+                cv2.putText(
+                    frame,
+                    f"SEARCHING: {target_name}",
+                    (12, frame.shape[0] - 20),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.7,
+                    SEARCHING_COLOR,
+                    2,
+                    cv2.LINE_AA,
+                )
+
+            draw_hud(frame, state, enrolled_names, servo_cmd.name)
+            show_preview("Face Locking", frame)
+
+            key = cv2.waitKey(1) & 0xFF
+            if key == ord("q"):
                 break
-        
+            if key == ord("r"):
+                gallery = load_gallery()
+                session.set_gallery(gallery)
+                enrolled_names = list_enrolled()
+    finally:
+        if session_logger is not None:
+            session_logger.close()
+        if mqtt_publisher is not None:
+            mqtt_publisher.close()
+        if servo is not None:
+            servo.close()
+        detector.close()
         cap.release()
-        cv2.destroyAllWindows()
-        self.client.loop_stop()
+        destroy_preview_windows()
+
+    return 0
+
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--broker", type=str, default=DEFAULT_BROKER, help="MQTT Broker Address")
-    parser.add_argument("--name", type=str, default="user", help="Target name to lock onto")
-    args = parser.parse_args()
-
-    node = VisionNode(args.broker, PORT, args.name)
-    node.run()
+    raise SystemExit(main())
