@@ -1,10 +1,15 @@
-*.onnx
-*.zip
-venv/Lib/site-packages/absl/flags/__pycache__/_helpers.cpython-313.pyc
-venv/
-venv310/
-db/
-enroll/
-node_modules/
-*.pdf
-dp.txt
+# Firmware secrets (generated locally)
+esp32/face_servo/config.h
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Logs / temp
+data/logs/_cam_*.jpg
+
+# Node
+backend/node_modules/
+config.bat
+node_modules

@@ -1,345 +1,224 @@
-"""
-face_locking.py
-"""
-import time
-import argparse
-import cv2
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+
 import numpy as np
-from pathlib import Path
-from dataclasses import dataclass
-from typing import List, Optional, Tuple, Dict
-from enum import Enum
-import mediapipe as mp
 
-# Import existing modules
-# We need to ensure we can import from . if run as a module or direct
-try:
-    from .haar_5pt import Haar5ptDetector, align_face_5pt, _bbox_from_5pt, _clip_box_xyxy
-    from .recognize import ArcFaceEmbedderONNX, FaceDBMatcher, load_db_npz
-except ImportError:
-    # If run directly: python src/face_locking.py
-    import sys
-    sys.path.append(str(Path(__file__).parent.parent))
-    from src.haar_5pt import Haar5ptDetector, align_face_5pt, _bbox_from_5pt, _clip_box_xyxy
-    from src.recognize import ArcFaceEmbedderONNX, FaceDBMatcher, load_db_npz
+from actions import ActionAnalyzer, FaceActions
+from detect import FaceDetection
+from face_db import IdentityMatch, identify_face, sanitize_person_name
+from face_utils import boxes_same_person, crop_face
 
-# ---------------------------------------------------------
-# Action Logic
-# ---------------------------------------------------------
+
 @dataclass
-class FaceAction:
-    timestamp: float
-    action_type: str
-    details: str
+class TrackedFace:
+    bbox: tuple[int, int, int, int]
+    detection_confidence: float
+    identity: IdentityMatch
+    keypoints: tuple | None = None
+    is_locked: bool = False
 
-class FaceActionDetector:
-    def __init__(self):
-        # MediaPipe Landmark Indices
-        # Left Eye (for EAR)
-        self.P_LEFT_EYE = [33, 160, 158, 133, 153, 144] 
-        # Right Eye (for EAR)
-        self.P_RIGHT_EYE = [362, 385, 387, 263, 373, 380]
-        # Mouth (for SMILE/MAR) - 61=left corner, 291=right corner, 0=upper lip, 17=lower lip
-        self.P_MOUTH = [61, 291, 0, 17]
-        # Nose for pose
-        self.P_NOSE_TIP = 1
-        
-        # Thresholds
-        self.EAR_THRESH = 0.22  # Below this -> closed
-        self.MAR_THRESH = 0.45  # Above this -> smile/open (simplified smile detection)
-        # Smile can also be detected by mouth corner width relative to face width
 
-        self.last_blink_time = 0.0
-        self.blink_cooldown = 0.3
-        
-        self.last_nose_x = None
+@dataclass
+class LockState:
+    target_name: str
+    status: str = "SEARCHING"
+    locked_face: TrackedFace | None = None
+    actions: FaceActions | None = None
+    lost_frames: int = 0
+    action_log: list[str] = field(default_factory=list)
 
-    def _ear(self, lm, idxs):
-        # eye aspect ratio
-        # vertical dists
-        v1 = np.linalg.norm(lm[idxs[1]] - lm[idxs[5]])
-        v2 = np.linalg.norm(lm[idxs[2]] - lm[idxs[4]])
-        # horizontal
-        h = np.linalg.norm(lm[idxs[0]] - lm[idxs[3]])
-        return (v1 + v2) / (2.0 * h + 1e-6)
 
-    def detect(self, mp_landmarks, frame_w, frame_h) -> List[Tuple[str, str]]:
-        """
-        Input: mp_landmarks (list of normalized x,y,z) from MediaPipe
-        Returns: list of (ActionType, Description)
-        """
-        actions = []
-        now = time.time()
-        
-        # Convert necessary landmarks to np arrays for calculation
-        coords = np.array([[p.x, p.y] for p in mp_landmarks])
-        
-        # 1. Blink Detection
-        left_ear = self._ear(coords, self.P_LEFT_EYE)
-        right_ear = self._ear(coords, self.P_RIGHT_EYE)
-        avg_ear = (left_ear + right_ear) / 2.0
-        
-        if avg_ear < self.EAR_THRESH:
-            if (now - self.last_blink_time) > self.blink_cooldown:
-                actions.append(("BLINK", f"EAR={avg_ear:.2f}"))
-                self.last_blink_time = now
+def bbox_center(bbox: tuple[int, int, int, int]) -> tuple[float, float]:
+    x1, y1, x2, y2 = bbox
+    return (x1 + x2) / 2.0, (y1 + y2) / 2.0
 
-        # 2. Smile Detection (Simple width checks or mouth alignment)
-        # Check if mouth corners are 'wide' or mouth is open
-        # Better simple smile: check if corners (61, 291) are higher than usual relative to upper lip (0)?
-        # Or just use mouth width / jaw width ratio?
-        # Let's use simple aspect ratio of mouth for "laugh/smile" (open mouth)
-        # and maybe specific corner comparison for closed smile.
-        # Simplest: Mouth width (61-291) vs Face Width (234-454 for cheeks)
-        left_cheek = coords[234]
-        right_cheek = coords[454]
-        face_width = np.linalg.norm(right_cheek - left_cheek)
-        
-        mouth_l = coords[61]
-        mouth_r = coords[291]
-        mouth_width = np.linalg.norm(mouth_r - mouth_l)
-        
-        ratio = mouth_width / (face_width + 1e-6)
-        if ratio > 0.45: # Tweak this
-             actions.append(("SMILE", f"ratio={ratio:.2f}"))
 
-        # 3. Head Movement (Left/Right)
-        # Check nose x relative to frame center (0.5 in normalized coords)
-        nose = coords[self.P_NOSE_TIP]
-        if nose[0] < 0.50:
-             actions.append(("MOVE_LEFT", f"nose_x={nose[0]:.2f}"))
-        elif nose[0] > 0.60:
-             actions.append(("MOVE_RIGHT", f"nose_x={nose[0]:.2f}"))
-             
-        return actions
+def center_distance(
+    bbox_a: tuple[int, int, int, int],
+    bbox_b: tuple[int, int, int, int],
+) -> float:
+    ax, ay = bbox_center(bbox_a)
+    bx, by = bbox_center(bbox_b)
+    return float(np.hypot(ax - bx, ay - by))
 
-# ---------------------------------------------------------
-# Face Locking System
-# ---------------------------------------------------------
-class LockState(Enum):
-    SEARCHING = 0
-    LOCKED = 1
-    # Could add LOST_RECOVERING state if we want hysteresis
 
-class FaceLockSystem:
-    def __init__(self, target_name: str, matcher: FaceDBMatcher, detector: Haar5ptDetector):
-        self.target_name = target_name
-        self.matcher = matcher
-        self.det = detector
-        self.state = LockState.SEARCHING
-        
-        self.action_det = FaceActionDetector()
-        self.history: List[FaceAction] = []
-        
-        self.locked_frames = 0
-        self.lost_frames = 0
-        self.MAX_LOST_FRAMES = 10  # Tolerance before unlocking
-        
-        # We need to store the session file name
-        ts = time.strftime("%Y%m%d%H%M%S")
-        safe_name = "".join(c for c in target_name if c.isalnum())
-        self.history_file = Path(f"{safe_name}_history_{ts}.txt")
-        
-        print(f"[FaceLock] Initialized. Target: {target_name}. Log: {self.history_file}")
+class FaceLockSession:
+    def __init__(
+        self,
+        target_name: str,
+        match_threshold: float = 0.45,
+        max_lost_frames: int = 45,
+        track_distance_px: float = 180.0,
+    ) -> None:
+        self.target_name = sanitize_person_name(target_name)
+        self.match_threshold = match_threshold
+        self.max_lost_frames = max_lost_frames
+        self.track_distance_px = track_distance_px
+        self.state = LockState(target_name=self.target_name)
+        self.action_analyzer = ActionAnalyzer()
+        self.gallery: dict[str, np.ndarray] = {}
+        self._last_action_signature: str | None = None
 
-    def log_action(self, atype: str, details: str):
-        now = time.time()
-        # Avoid spamming movement logs? Maybe only log on change?
-        # For assignment, "record a history" is key.
-        # We can implement a simple deduplication: don't log same action within 0.5s
-        if self.history:
-            last = self.history[-1]
-            if last.action_type == atype and (now - last.timestamp) < 1.0:
-                return
+    def set_gallery(self, gallery: dict[str, np.ndarray]) -> None:
+        self.gallery = gallery
 
-        act = FaceAction(timestamp=now, action_type=atype, details=details)
-        self.history.append(act)
-        
-        line = f"{time.strftime('%H:%M:%S', time.localtime(now))} | {atype} | {details}\n"
-        with open(self.history_file, "a", encoding="utf-8") as f:
-            f.write(line)
-        print(f">> ACTION: {atype} ({details})")
+    def process_frame(
+        self,
+        detections: list[FaceDetection],
+        embeddings: list[np.ndarray],
+        frame_bgr: np.ndarray,
+        frame_width: int,
+        frame_height: int,
+    ) -> tuple[list[TrackedFace], LockState]:
+        tracked_faces: list[TrackedFace] = []
 
-    def process_frame(self, frame: np.ndarray, embedder: ArcFaceEmbedderONNX) -> Tuple[np.ndarray, Optional[object]]:
-        vis = frame.copy()
-        H, W = vis.shape[:2]
-
-        faces, mp_res = self.det.detect_with_mesh(frame, max_faces=5)
-
-        # 1. Process all faces to find matches
-        # We want to identify everyone, but only "lock" on the target.
-        target_face = None
-        target_sim = 0.0
-
-        for f in faces:
-            # Default gray box for unknown/processing
-            cv2.rectangle(vis, (f.x1, f.y1), (f.x2, f.y2), (100, 100, 100), 1)
-
-            aligned, _ = align_face_5pt(frame, f.kps, out_size=(112, 112))
-            emb = embedder.embed(aligned)
-            mr = self.matcher.match(emb)
-
-            if mr.accepted:
-                # It is a known person
-                is_target = (mr.name == self.target_name)
-                
-                if is_target:
-                    # Keep track of the best target candidate
-                    if mr.similarity > target_sim:
-                        target_sim = mr.similarity
-                        target_face = f
-                else:
-                    # Just label other known people immediately
-                    cv2.rectangle(vis, (f.x1, f.y1), (f.x2, f.y2), (255, 200, 0), 2) # Cyan/Gold
-                    cv2.putText(
-                        vis,
-                        mr.name,
-                        (f.x1, f.y1 - 10),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        0.6,
-                        (255, 200, 0),
-                        2
-                    )
-
-        # 2. State Machine Logic for Target
-        
-        # Handle state transitions based on whether target was found this frame
-        if self.state == LockState.SEARCHING:
-            cv2.putText(
-                vis,
-                f"SEARCHING: {self.target_name}",
-                (10, 30),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.8,
-                (0, 165, 255),
-                2
+        for detection, embedding in zip(detections, embeddings):
+            identity = identify_face(embedding, self.gallery, threshold=self.match_threshold)
+            tracked_faces.append(
+                TrackedFace(
+                    bbox=detection.bbox,
+                    detection_confidence=detection.confidence,
+                    identity=identity,
+                    keypoints=detection.keypoints,
+                )
             )
 
-            if target_face is not None:
-                self.state = LockState.LOCKED
-                self.lost_frames = 0
-                self.log_action("LOCK_ACQUIRED", f"sim={target_sim:.2f}")
-
-        # Note: If we just transitioned to LOCKED, we fall through to this block if we use 'if' 
-        # But usually we wait for next frame or handle it now. 
-        # Let's handle it now (or next frame). The original code used elif, so it waited.
-        # Let's use 'if' so we immediately start tracking if found.
-        if self.state == LockState.LOCKED:
-            if target_face is not None:
-                self.lost_frames = 0
-                f = target_face
-                
-                # Highlight Target
-                cv2.rectangle(vis, (f.x1, f.y1), (f.x2, f.y2), (0, 255, 0), 3)
-                cv2.putText(
-                    vis,
-                    f"TARGET: {self.target_name}",
-                    (f.x1, f.y1 - 10),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.6,
-                    (0, 255, 0),
-                    2
-                )
-                
-                # Action Detection on Target
-                if mp_res and mp_res.multi_face_landmarks:
-                    fw_x, fw_y = (f.x1 + f.x2) / 2, (f.y1 + f.y2) / 2
-                    best_lm = None
-                    min_dist = float("inf")
-
-                    for lm_list in mp_res.multi_face_landmarks:
-                        nose = lm_list.landmark[1]
-                        nx, ny = nose.x * W, nose.y * H
-                        dist = ((nx - fw_x) ** 2 + (ny - fw_y) ** 2) ** 0.5
-
-                        if dist < min_dist:
-                            min_dist = dist
-                            best_lm = lm_list.landmark
-
-                    if best_lm and min_dist < max(f.x2 - f.x1, f.y2 - f.y1):
-                        actions = self.action_det.detect(best_lm, W, H)
-                        for atype, desc in actions:
-                            self.log_action(atype, desc)
-                            cv2.putText(
-                                vis,
-                                f"ACT: {atype}",
-                                (10, H - 40),
-                                cv2.FONT_HERSHEY_SIMPLEX,
-                                0.7,
-                                (0, 255, 255),
-                                2
-                            )
+        tracked_faces = self._dedupe_tracked_faces(tracked_faces)
+        tracked_faces = self._upgrade_near_target_matches(tracked_faces)
+        locked_candidate = self._select_locked_face(tracked_faces)
+        if locked_candidate is None:
+            self.state.lost_frames += 1
+            if self.state.locked_face is not None and self.state.lost_frames <= self.max_lost_frames:
+                self.state.status = "LOST"
             else:
-                # Target not found this frame
-                self.lost_frames += 1
-                cv2.putText(
-                    vis,
-                    f"LOCKED: {self.target_name}", # Header matches
-                    (10, 30),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.8,
-                    (0, 255, 0),
-                    2
+                self.state.status = "SEARCHING"
+                self.state.locked_face = None
+                self.state.actions = None
+        else:
+            locked_candidate.is_locked = True
+            self.state.locked_face = locked_candidate
+            self.state.lost_frames = 0
+            self.state.status = "LOCKED"
+            tracked_faces = self._suppress_overlapping_faces(tracked_faces, locked_candidate)
+
+            if locked_candidate.keypoints and len(locked_candidate.keypoints) >= 4:
+                face_crop = crop_face(frame_bgr, locked_candidate.bbox)
+                actions = self.action_analyzer.analyze(
+                    locked_candidate.keypoints,
+                    frame_width,
+                    frame_height,
+                    face_crop,
+                    locked_candidate.bbox,
                 )
-                cv2.putText(
-                    vis,
-                    f"LOST ({self.lost_frames}/{self.MAX_LOST_FRAMES})",
-                    (10, 60),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.7,
-                    (0, 0, 255),
-                    2
+                self.state.actions = actions
+                self._record_action_changes(actions)
+            else:
+                self.state.actions = None
+
+        if self.state.locked_face is not None:
+            tracked_faces = self._suppress_overlapping_faces(tracked_faces, self.state.locked_face)
+
+        return tracked_faces, self.state
+
+    def _dedupe_tracked_faces(self, tracked_faces: list[TrackedFace]) -> list[TrackedFace]:
+        """Keep one box per face — prefer target match, then best identity score."""
+        if len(tracked_faces) <= 1:
+            return tracked_faces
+
+        def priority(face: TrackedFace) -> tuple:
+            return (
+                face.identity.name == self.target_name,
+                face.identity.is_known,
+                face.identity.score,
+                face.detection_confidence,
+            )
+
+        ranked = sorted(tracked_faces, key=priority, reverse=True)
+        kept: list[TrackedFace] = []
+        for face in ranked:
+            if all(not boxes_same_person(face.bbox, existing.bbox) for existing in kept):
+                kept.append(face)
+        return kept
+
+    def _upgrade_near_target_matches(self, tracked_faces: list[TrackedFace]) -> list[TrackedFace]:
+        """Single-speaker mode: treat strong near-matches as the enrolled target."""
+        if len(self.gallery) != 1 or self.target_name not in self.gallery:
+            return tracked_faces
+
+        relaxed_threshold = max(0.38, self.match_threshold - 0.08)
+        upgraded: list[TrackedFace] = []
+        for face in tracked_faces:
+            if face.identity.name is None and face.identity.score >= relaxed_threshold:
+                upgraded.append(
+                    TrackedFace(
+                        bbox=face.bbox,
+                        detection_confidence=face.detection_confidence,
+                        identity=IdentityMatch(name=self.target_name, score=face.identity.score),
+                        keypoints=face.keypoints,
+                    )
                 )
+            else:
+                upgraded.append(face)
+        return upgraded
 
-                if self.lost_frames > self.MAX_LOST_FRAMES:
-                    self.state = LockState.SEARCHING
-                    self.log_action("LOCK_LOST", "Target disappeared")
+    def _suppress_overlapping_faces(
+        self,
+        tracked_faces: list[TrackedFace],
+        locked_face: TrackedFace,
+    ) -> list[TrackedFace]:
+        """Hide duplicate boxes on the same person (one LOCKED, one Unknown)."""
+        return [
+            face
+            for face in tracked_faces
+            if face.is_locked or not boxes_same_person(face.bbox, locked_face.bbox)
+        ]
 
-        return vis, target_face
+    def _select_locked_face(self, tracked_faces: list[TrackedFace]) -> TrackedFace | None:
+        candidates = [face for face in tracked_faces if face.identity.name == self.target_name]
+        if not candidates:
+            if self.state.locked_face is None:
+                return None
+            previous_bbox = self.state.locked_face.bbox
+            nearby = [
+                face
+                for face in tracked_faces
+                if boxes_same_person(face.bbox, previous_bbox)
+            ]
+            if not nearby:
+                return None
+            return max(nearby, key=lambda face: face.identity.score)
 
+        if self.state.locked_face is not None:
+            previous_bbox = self.state.locked_face.bbox
+            candidates.sort(key=lambda face: center_distance(face.bbox, previous_bbox))
+            nearest = candidates[0]
+            if (
+                center_distance(nearest.bbox, previous_bbox) <= self.track_distance_px
+                or boxes_same_person(nearest.bbox, previous_bbox)
+            ):
+                return nearest
+            return None
 
-def main():
-    cfg = argparse.ArgumentParser()
-    cfg.add_argument("--name", type=str, default="user", help="Target identity to lock onto")
-    args = cfg.parse_args()
-    
-    # Init
-    db_path = Path("data/db/face_db.npz")
-    if not db_path.exists():
-        print("No database found! Please run enroll.py first.")
-        return
+        return max(candidates, key=lambda face: face.identity.score)
 
-    det = Haar5ptDetector(min_size=(70, 70), debug=False)
-    embedder = ArcFaceEmbedderONNX(input_size=(112, 112))
-    
-    db = load_db_npz(db_path)
-    if args.name not in db:
-        print(f"Warning: '{args.name}' not in database. Available: {list(db.keys())}")
-        # Proceed anyway? No, impossible to lock.
-        # But let's allow it to start scanning so user can see failures.
-    
-    matcher = FaceDBMatcher(db, dist_thresh=0.60)
-    
-    system = FaceLockSystem(args.name, matcher, det)
-    
-    cap = cv2.VideoCapture(1)
-    print("Mask Locking System Started. Press 'q' to quit.")
-    
-    while True:
-        ok, frame = cap.read()
-        if not ok: break
-        
-        # Mirror the frame (user requested to "remove" the flip, implying they want the opposite of current)
-        frame = cv2.flip(frame, 1)
-        
-        vis, _ = system.process_frame(frame, embedder)
-        
-        cv2.imshow("Face Locking", vis)
-        if cv2.waitKey(1) & 0xFF == ord('q'):
-            break
-            
-    cap.release()
-    cv2.destroyAllWindows()
+    def _record_action_changes(self, actions: FaceActions) -> None:
+        parts: list[str] = [actions.horizontal]
+        if actions.smiling:
+            parts.append("SMILE")
+        if actions.blinked:
+            parts.append("BLINK")
+        if not actions.eyes_open:
+            parts.append("EYES_CLOSED")
 
-if __name__ == "__main__":
-    main()
+        signature = "|".join(parts)
+        if signature == self._last_action_signature:
+            return
+
+        self._last_action_signature = signature
+        timestamp = datetime.now(timezone.utc).strftime("%H:%M:%S")
+        message = f"[{timestamp}] {signature}"
+        self.state.action_log.append(message)
+        if len(self.state.action_log) > 8:
+            self.state.action_log = self.state.action_log[-8:]

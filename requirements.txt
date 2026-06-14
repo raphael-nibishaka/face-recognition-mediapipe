@@ -3,5 +3,7 @@ numpy
 onnxruntime
 opencv-python
 paho-mqtt
+pyserial
 scipy
 tqdm
+pandas
